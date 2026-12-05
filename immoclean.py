@@ -2,6 +2,7 @@ import streamlit as st
 import pandas as pd
 import os
 import datetime
+import calendar
 import re
 import json
 import html as _html
@@ -124,7 +125,7 @@ def calculer_cible_passages(services_str):
     else:
         return 4
 
-# --- دالة التحقق من خلاص إقامة في شهر معين (YYYY-MM) ---
+# --- دوال مساعدة للشهور وحساب الخلاص ---
 MOIS_FR = {
     1: "Janvier", 2: "Février", 3: "Mars", 4: "Avril",
     5: "Mai", 6: "Juin", 7: "Juillet", 8: "Août",
@@ -135,6 +136,12 @@ MOIS_AR = {
     5: "ماي", 6: "يونيو", 7: "يوليوز", 8: "غشت",
     9: "شتنبر", 10: "أكتوبر", 11: "نونبر", 12: "دجنبر"
 }
+
+def _mois_precedent(annee, mois):
+    return (annee - 1, 12) if mois == 1 else (annee, mois - 1)
+
+def _mois_suivant(annee, mois):
+    return (annee + 1, 1) if mois == 12 else (annee, mois + 1)
 
 def verifier_paiement_client_mois(df_fin, res_nom, mois_key):
     """
@@ -173,6 +180,82 @@ def verifier_paiement_client_mois(df_fin, res_nom, mois_key):
         paye_par = str(r.get("Paye_Par", "")).strip()
 
     return (montant_total > 0), montant_total, date_paie, paye_par
+
+# --- 🚨 دالة تنبيه الأداء بالاعتماد على يوم الأداء (قبل يومين فقط + واش خالصة ولا لا) ---
+def extraire_jour_paiement(jour_str):
+    s = str(jour_str).strip()
+    if not s or s.lower() == "nan":
+        return None
+    m_iso = re.match(r"^\d{4}-\d{1,2}-(\d{1,2})$", s)
+    if m_iso:
+        j = int(m_iso.group(1))
+        return max(1, min(31, j))
+    m_dmy = re.match(r"^(\d{1,2})[/-]\d{1,2}[/-]\d{2,4}$", s)
+    if m_dmy:
+        j = int(m_dmy.group(1))
+        return max(1, min(31, j))
+    m_num = re.search(r"\b(\d{1,2})\b", s)
+    if not m_num:
+        m_num = re.search(r"(\d{1,2})", s)
+    if m_num:
+        j = int(m_num.group(1))
+        if 1 <= j <= 31:
+            return j
+    return None
+
+def _date_echeance_mois(annee, mois, jour_num):
+    dernier_jour = calendar.monthrange(annee, mois)[1]
+    return datetime.date(annee, mois, min(jour_num, dernier_jour))
+
+def verifier_alerte_paiement_client(df_fin, res_nom, jour_paie_str, today=None):
+    """
+    كترجع (واش_كاين_تنبيه, نص_التنبيه) بناءً على:
+    1) يوم الأداء ديال الإقامة (كل استحقاق فـ شهر M كيخلص الشهر M-1)
+    2) واش مقيدة خالصة فـ Finances لداك الشهر ولا لا
+    3) كتعلم فقط ابتداءً من يومين قبل يوم الأداء (أو فـ نهارو / إلى فاتو)
+    """
+    if today is None:
+        today = datetime.date.today()
+
+    jour_num = extraire_jour_paiement(jour_paie_str)
+    if jour_num is None:
+        return False, ""
+
+    # 1. استحقاق هذا الشهر (كيخلص الشهر اللي قبلو)
+    due_curr = _date_echeance_mois(today.year, today.month, jour_num)
+    diff_curr = (due_curr - today).days
+    prev_y, prev_m = _mois_precedent(today.year, today.month)
+    mois_facture_curr = f"{prev_y}-{prev_m:02d}"
+
+    if diff_curr <= 2:
+        est_paye_curr, _, _, _ = verifier_paiement_client_mois(df_fin, res_nom, mois_facture_curr)
+        if not est_paye_curr:
+            if diff_curr == 2:
+                return True, f"باقي يومين (يوم {due_curr.strftime('%d/%m')})"
+            elif diff_curr == 1:
+                return True, f"غداً وقت الأداء ({due_curr.strftime('%d/%m')})"
+            elif diff_curr == 0:
+                return True, f"اليوم وقت الأداء ({due_curr.strftime('%d/%m')})"
+            else:
+                return True, f"متأخرة بـ {abs(diff_curr)} يوم (يوم {due_curr.strftime('%d/%m')})"
+
+    # 2. استحقاق بداية الشهر القادم (مثلاً نهار 30 أو 31 للي عندهم الأداء نهار 1 أو 2)
+    next_year, next_month = _mois_suivant(today.year, today.month)
+    due_next = _date_echeance_mois(next_year, next_month, jour_num)
+    diff_next = (due_next - today).days
+    mois_facture_next = f"{today.year}-{today.month:02d}"
+
+    if 0 <= diff_next <= 2:
+        est_paye_next, _, _, _ = verifier_paiement_client_mois(df_fin, res_nom, mois_facture_next)
+        if not est_paye_next:
+            if diff_next == 2:
+                return True, f"باقي يومين (يوم {due_next.strftime('%d/%m')})"
+            elif diff_next == 1:
+                return True, f"غداً وقت الأداء ({due_next.strftime('%d/%m')})"
+            else:
+                return True, f"اليوم وقت الأداء ({due_next.strftime('%d/%m')})"
+
+    return False, ""
 
 # --- دالة تنظيف النصوص للـ PDF ---
 def txt_pdf(texte):
@@ -365,10 +448,6 @@ def _taches_par_defaut_client(df_clients, client_nom):
     return " + ".join(taches) if taches else "Nettoyage"
 
 def sync_historique_auto(df_plan, df_hist, df_clients, date_debut=None):
-    """
-    يسجل أوتوماتيكياً جميع الحصص المبرمجة في Planning من date_debut إلى اليوم
-    في ورقة Historique بحالة 'En attente' (دازت)، بدون أي تكرار.
-    """
     if df_plan is None or df_plan.empty:
         return df_hist, 0
 
@@ -841,16 +920,18 @@ if menu == "Tableau de bord":
     
     residences_a_facturer = 0
     clients_en_retard = []
+    alertes_details = []
     
-    if not df_clients.empty and not df_hist.empty:
+    if not df_clients.empty:
+        today_dt = datetime.date.today()
         for _, row in df_clients.iterrows():
             client = str(row["Résidence"]).strip()
-            cible = calculer_cible_passages(row.get("Services", ""))
-            
-            passages_non_payes = len(df_hist[(df_hist["Résidence"].astype(str).str.strip() == client) & (df_hist["Statut"] == "En attente")])
-            if passages_non_payes >= cible:
+            jour_paie_c = str(row.get("Jour de paiement", "")).strip()
+            doit_alerter, msg_alerte = verifier_alerte_paiement_client(df_fin, client, jour_paie_c, today=today_dt)
+            if doit_alerter:
                 residences_a_facturer += 1
                 clients_en_retard.append(client)
+                alertes_details.append(f"🏢 {client} ({msg_alerte})")
 
     total_revenus = pd.to_numeric(df_fin[df_fin["Type"] == "Entrée (Revenu)"]["Montant (MAD)"], errors='coerce').fillna(0).sum() if not df_fin.empty else 0
     total_depenses = pd.to_numeric(df_fin[df_fin["Type"] == "Sortie (Dépense)"]["Montant (MAD)"], errors='coerce').fillna(0).sum() if not df_fin.empty else 0
@@ -874,11 +955,11 @@ if menu == "Tableau de bord":
     
     st.metric(label="💰 المداخيل المستلمة فعلياً (بعد مصاريف الصندوق)", value=f"{revenus_nets_caisse:,.0f} MAD")
     
-    if clients_en_retard:
+    if alertes_details:
         st.markdown(f"""
         <div style="background-color: #ffebee; border-left: 6px solid #d32f2f; padding: 15px; border-radius: 8px; margin: 15px 0;">
-            <h4 style="color: #c62828 !important; margin: 0;">🚨 تنبيه الأداء: إقامات وصلت لوقت الخلاص!</h4>
-            <p style="color: #b71c1c; font-size: 16px; font-weight: bold; margin: 5px 0 0 0;">🏢 {'  |  🏢 '.join(clients_en_retard)}</p>
+            <h4 style="color: #c62828 !important; margin: 0;">🚨 تنبيه الأداء (قبل يومين من وقت الأداء أو متأخرة وغير مخلصة):</h4>
+            <p style="color: #b71c1c; font-size: 15px; font-weight: bold; margin: 8px 0 0 0;">{' &nbsp;|&nbsp; '.join(alertes_details)}</p>
         </div>
         """, unsafe_allow_html=True)
 
@@ -1102,7 +1183,7 @@ if menu == "Tableau de bord":
         st.info("الجدول الزمني (Planning) فارغ حالياً.")
 
 # ==========================================
-# 1B. Suivi des Paiements (تتبع الخلاص الشهري)
+# 1B. Suivi des Paiements (تتبع الخلاص - الشهر الماضي + حساب ذكي لنهار 15)
 # ==========================================
 elif menu == "Suivi des Paiements":
     st.header("💳 تتبع الخلاص الشهري للزبناء (Suivi des Paiements)")
@@ -1115,105 +1196,109 @@ elif menu == "Suivi des Paiements":
         st.info("لا توجد إقامات مسجلة حالياً.")
     else:
         today = datetime.date.today()
+        # دائماً كيعرض الشهر اللي قبلو (الشهر - 1) بشكل افتراضي
+        def_annee, def_mois = _mois_precedent(today.year, today.month)
+        annees_dispo = sorted(list(set([today.year - 1, def_annee, today.year, today.year + 1])))
+
         col_m1, col_m2, col_m3 = st.columns([2, 1, 2])
         with col_m1:
             mois_num = st.selectbox(
-                "📅 اختر الشهر",
+                "📅 الشهر (افتراضياً: الشهر الماضي)",
                 options=list(range(1, 13)),
-                index=today.month - 1,
+                index=def_mois - 1,
                 format_func=lambda m: f"{m:02d} - {MOIS_AR[m]} ({MOIS_FR[m]})"
             )
         with col_m2:
-            annees_dispo = list(range(today.year - 1, today.year + 2))
-            annee_sel = st.selectbox("📆 السنة", options=annees_dispo, index=1)
+            annee_sel = st.selectbox("📆 السنة", options=annees_dispo, index=annees_dispo.index(def_annee))
         with col_m3:
             filtre_statut = st.radio(
                 "🔍 عرض:",
-                ["الكل", "⏳ باقي ما خلصوش", "✅ مخلصين"],
+                ["الكل", "🔴 ما خالصش", "🟡 جاري", "🟢 خالص"],
                 horizontal=True
             )
 
         mois_key = f"{annee_sel}-{mois_num:02d}"
-        st.markdown(f"### 🗓️ وضعية الخلاص لشهر **{MOIS_AR[mois_num]} {annee_sel}** (`{mois_key}`)")
+        col_mois_titre = f"{MOIS_AR[mois_num]} {annee_sel}"
+        next_y, next_m = _mois_suivant(annee_sel, mois_num)
 
         lignes_suivi = []
-        total_attendu = 0.0
-        total_encaisse = 0.0
         nb_payes = 0
-        clients_non_payes = []
+        nb_impayes = 0
+        nb_en_cours = 0
+        total_encaisse = 0.0
+        total_reste_du = 0.0
+        clients_a_encaisser = []
 
         for _, row in df_clients.iterrows():
             res = str(row["Résidence"]).strip()
-            syndic = str(row.get("Responsable", "")).strip()
-            tel = str(row.get("Téléphone", "")).strip()
             jour_p = str(row.get("Jour de paiement", "")).strip()
             prix = to_float_safe(row.get("Prix TTC (MAD)", 0))
-            total_attendu += prix
 
-            est_paye, mnt_recu, d_paie, qui = verifier_paiement_client_mois(df_fin, res, mois_key)
+            jour_num = extraire_jour_paiement(jour_p) or 1
+            date_echeance = _date_echeance_mois(next_y, next_m, jour_num)
+
+            est_paye, mnt_recu, _, _ = verifier_paiement_client_mois(df_fin, res, mois_key)
+
             if est_paye:
                 nb_payes += 1
                 total_encaisse += mnt_recu
-                statut_txt = "✅ مخلص"
+                statut_cell = "🟢 خالص"
+            elif today < date_echeance:
+                # الإقامات اللي عندهم الخلاص مثلاً نهار 15 ومازال ما وصلش وقتهم
+                nb_en_cours += 1
+                statut_cell = f"🟡 جاري (الخلاص يوم {date_echeance.strftime('%d/%m')})"
+                clients_a_encaisser.append({"Résidence": res, "Prix": prix, "Tag": statut_cell})
             else:
-                statut_txt = "⏳ باقي ما خلصش"
-                clients_non_payes.append({"Résidence": res, "Prix": prix, "Téléphone": tel, "Syndic": syndic})
+                nb_impayes += 1
+                total_reste_du += prix
+                statut_cell = "🔴 ما خالصش"
+                clients_a_encaisser.append({"Résidence": res, "Prix": prix, "Tag": statut_cell})
 
             lignes_suivi.append({
                 "اسم الإقامة": res,
-                "السانديك": syndic,
-                "الهاتف": tel,
-                "يوم الأداء": jour_p,
-                "ثمن الاشتراك": prix,
-                "المستخلص": mnt_recu if est_paye else 0.0,
-                "الحالة": statut_txt,
-                "تاريخ الخلاص": d_paie if est_paye else "—",
-                "شكون تسلم": qui if est_paye else "—"
+                col_mois_titre: statut_cell
             })
 
-        total_clients_s = len(df_clients)
-        nb_impayes = total_clients_s - nb_payes
-        reste_a_encaisser = max(0.0, total_attendu - total_encaisse)
-        taux = (total_encaisse / total_attendu) if total_attendu > 0 else 0.0
-
         k1, k2, k3, k4 = st.columns(4)
-        k1.metric("✅ مخلصين", f"{nb_payes} / {total_clients_s}")
-        k2.metric("⏳ باقي ما خلصوش", f"{nb_impayes} إقامات")
-        k3.metric("💰 الفلوس اللي دخلات", f"{total_encaisse:,.0f} MAD")
-        k4.metric("🚨 باقي كيتسال فـ السوق", f"{reste_a_encaisser:,.0f} MAD")
+        k1.metric("🟢 خالصين", f"{nb_payes} / {len(df_clients)}")
+        k2.metric("🔴 ما خالصينش", f"{nb_impayes}")
+        k3.metric("🟡 مازال ما وصل وقتهم", f"{nb_en_cours}")
+        k4.metric("🚨 باقي واجب الاستخلاص", f"{total_reste_du:,.0f} MAD")
 
-        st.progress(min(1.0, taux), text=f"نسبة التحصيل لشهر {MOIS_AR[mois_num]}: {taux * 100:.0f}% ({total_encaisse:,.0f} / {total_attendu:,.0f} MAD)")
+        st.caption(f"💡 الإقامات اللي كيتخلصو نهار 15 (أو وسط الشهر) كيبقاو بعلامة **🟡 جاري** حتى كيوصل نهار الأداء ديالهم، ومن بعد كيقلبو أوتوماتيكياً لـ **🔴 ما خالصش** إيلا ما تخلصوش.")
 
         df_suivi = pd.DataFrame(lignes_suivi)
-        if filtre_statut == "⏳ باقي ما خلصوش":
-            df_suivi_view = df_suivi[df_suivi["الحالة"] == "⏳ باقي ما خلصش"]
-        elif filtre_statut == "✅ مخلصين":
-            df_suivi_view = df_suivi[df_suivi["الحالة"] == "✅ مخلص"]
+        if filtre_statut == "🔴 ما خالصش":
+            df_suivi_view = df_suivi[df_suivi[col_mois_titre].str.startswith("🔴")]
+        elif filtre_statut == "🟡 جاري":
+            df_suivi_view = df_suivi[df_suivi[col_mois_titre].str.startswith("🟡")]
+        elif filtre_statut == "🟢 خالص":
+            df_suivi_view = df_suivi[df_suivi[col_mois_titre].str.startswith("🟢")]
         else:
             df_suivi_view = df_suivi
 
         if not df_suivi_view.empty:
-            def colorer_suivi(r):
-                if r["الحالة"] == "✅ مخلص":
-                    return ['background-color: #e8f5e9; color: #1b5e20; font-weight: bold;'] * len(r)
-                return ['background-color: #ffebee; color: #b71c1c; font-weight: bold;'] * len(r)
+            def colorer_suivi_2cols(r):
+                val = str(r[col_mois_titre])
+                if val.startswith("🟢"):
+                    return ['', 'background-color: #e8f5e9; color: #1b5e20; font-weight: bold;']
+                elif val.startswith("🟡"):
+                    return ['', 'background-color: #fff8e1; color: #e65100; font-weight: bold;']
+                return ['', 'background-color: #ffebee; color: #b71c1c; font-weight: bold;']
 
-            styled_suivi = df_suivi_view.style.apply(colorer_suivi, axis=1).format({
-                "ثمن الاشتراك": lambda v: f"{to_float_safe(v):,.0f} MAD",
-                "المستخلص": lambda v: f"{to_float_safe(v):,.0f} MAD"
-            })
+            styled_suivi = df_suivi_view.style.apply(colorer_suivi_2cols, axis=1)
             st.dataframe(styled_suivi, use_container_width=True, hide_index=True)
         else:
-            st.success("🎉 جميع الإقامات مخلصة فهاد الشهر!")
+            st.success("🎉 لا توجد إقامات في هذا الفلتر!")
 
-        if clients_non_payes:
+        if clients_a_encaisser:
             st.markdown("---")
-            st.subheader(f"⚡ تأكيد خلاص سريع لشهر {MOIS_AR[mois_num]} {annee_sel}")
+            st.subheader(f"⚡ تأكيد خلاص سريع لشهر {col_mois_titre}")
             with st.form("form_paiement_rapide_suivi"):
                 c_q1, c_q2, c_q3 = st.columns(3)
-                noms_impayes = [c["Résidence"] for c in clients_non_payes]
-                res_sel = c_q1.selectbox("🏢 اختر الإقامة اللي خلصات", noms_impayes)
-                prix_def = next((c["Prix"] for c in clients_non_payes if c["Résidence"] == res_sel), 500.0)
+                noms_a_enc = [c["Résidence"] for c in clients_a_encaisser]
+                res_sel = c_q1.selectbox("🏢 اختر الإقامة اللي خلصات", noms_a_enc)
+                prix_def = next((c["Prix"] for c in clients_a_encaisser if c["Résidence"] == res_sel), 500.0)
                 mnt_sel = c_q2.number_input("💵 المبلغ المستلم (MAD)", min_value=0.0, value=float(prix_def), step=50.0)
                 qui_sel = c_q3.selectbox("👤 شكون تسلم الفلوس", ["Caisse (صندوق الشركة)", "Driss", "Younnes"])
                 cloturer_hist = st.checkbox("✅ تصفية الحصص ديال هاد الإقامة فـ Historique (En attente → Payé)", value=True)
@@ -1236,7 +1321,7 @@ elif menu == "Suivi des Paiements":
                             df_hist.loc[mask_h, "Statut"] = "Payé"
                             save_data("Historique", df_hist)
 
-                    st.success(f"🎉 تم تسجيل خلاص **{res_sel}** لشهر **{MOIS_AR[mois_num]} {annee_sel}** ({mnt_sel:,.0f} MAD) بنجاح!")
+                    st.success(f"🎉 تم تسجيل خلاص **{res_sel}** لشهر **{col_mois_titre}** ({mnt_sel:,.0f} MAD) بنجاح!")
                     st.rerun()
 
 # ==========================================
@@ -1409,13 +1494,14 @@ elif menu == "Pointage & Paiements":
                 df_hist.loc[(df_hist["Résidence"] == res_pay) & (df_hist["Statut"] == "En attente"), "Statut"] = "Payé"
                 save_data("Historique", df_hist)
                 
-                mois_courant_tag = datetime.date.today().strftime("%Y-%m")
+                p_y, p_m = _mois_precedent(datetime.date.today().year, datetime.date.today().month)
+                mois_facture_tag = f"{p_y}-{p_m:02d}"
                 new_fin = pd.DataFrame([{
                     "Date": str(datetime.date.today()),
                     "Type": "Entrée (Revenu)",
                     "Categorie": "Abonnement Résidence",
                     "Montant (MAD)": montant_encaisse,
-                    "Description": f"Paiement mensuel [{mois_courant_tag}] - {res_pay}",
+                    "Description": f"Paiement mensuel [{mois_facture_tag}] - {res_pay}",
                     "Paye_Par": encaisse_par
                 }])
                 df_fin = pd.concat([df_fin, new_fin], ignore_index=True)
