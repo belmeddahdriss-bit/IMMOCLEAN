@@ -125,7 +125,7 @@ def calculer_cible_passages(services_str):
     else:
         return 4
 
-# --- دوال مساعدة للشهور وحساب الخلاص ---
+# --- دوال مساعدة للشهور وحساب الخلاص (قاعدة 10 أيام قبل أو بعد وقت الأداء) ---
 MOIS_FR = {
     1: "Janvier", 2: "Février", 3: "Mars", 4: "Avril",
     5: "Mai", 6: "Juin", 7: "Juillet", 8: "Août",
@@ -143,60 +143,17 @@ def _mois_precedent(annee, mois):
 def _mois_suivant(annee, mois):
     return (annee + 1, 1) if mois == 12 else (annee, mois + 1)
 
-def verifier_paiement_client_mois(df_fin, res_nom, mois_key):
-    """
-    كيتحقق من ورقة Finances واش الإقامة خلصات فـ الشهر المطلوب (mois_key = 'YYYY-MM').
-    كيقبل الخلاص المسجل بـ [YYYY-MM] فـ الوصف أو المسجل بتاريخ فـ نفس الشهر.
-    """
-    if df_fin is None or df_fin.empty:
-        return False, 0.0, "", ""
-    res_clean = str(res_nom).strip().lower()
-    if not res_clean:
-        return False, 0.0, "", ""
-
-    df_entrees = df_fin[df_fin["Type"].astype(str).str.contains("Entrée", case=False, na=False)]
-    montant_total = 0.0
-    date_paie = ""
-    paye_par = ""
-    pattern_res = rf"(?<!\w){re.escape(res_clean)}(?!\w)"
-
-    for _, r in df_entrees.iterrows():
-        desc = str(r.get("Description", ""))
-        desc_low = desc.lower()
-        if not re.search(pattern_res, desc_low):
-            continue
-
-        match_tag = re.search(r"\[(\d{4}-\d{2})\]", desc)
-        if match_tag:
-            if match_tag.group(1) != mois_key:
-                continue
-        else:
-            d_row = str(r.get("Date", "")).strip()
-            if not d_row.startswith(mois_key):
-                continue
-
-        montant_total += to_float_safe(r.get("Montant (MAD)", 0))
-        date_paie = str(r.get("Date", "")).strip()
-        paye_par = str(r.get("Paye_Par", "")).strip()
-
-    return (montant_total > 0), montant_total, date_paie, paye_par
-
-# --- 🚨 دالة تنبيه الأداء بالاعتماد على يوم الأداء (قبل يومين فقط + واش خالصة ولا لا) ---
 def extraire_jour_paiement(jour_str):
     s = str(jour_str).strip()
     if not s or s.lower() == "nan":
         return None
     m_iso = re.match(r"^\d{4}-\d{1,2}-(\d{1,2})$", s)
     if m_iso:
-        j = int(m_iso.group(1))
-        return max(1, min(31, j))
+        return max(1, min(31, int(m_iso.group(1))))
     m_dmy = re.match(r"^(\d{1,2})[/-]\d{1,2}[/-]\d{2,4}$", s)
     if m_dmy:
-        j = int(m_dmy.group(1))
-        return max(1, min(31, j))
-    m_num = re.search(r"\b(\d{1,2})\b", s)
-    if not m_num:
-        m_num = re.search(r"(\d{1,2})", s)
+        return max(1, min(31, int(m_dmy.group(1))))
+    m_num = re.search(r"\b(\d{1,2})\b", s) or re.search(r"(\d{1,2})", s)
     if m_num:
         j = int(m_num.group(1))
         if 1 <= j <= 31:
@@ -207,13 +164,96 @@ def _date_echeance_mois(annee, mois, jour_num):
     dernier_jour = calendar.monthrange(annee, mois)[1]
     return datetime.date(annee, mois, min(jour_num, dernier_jour))
 
+def _parse_date_safe(date_str):
+    s = str(date_str).strip()
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y"):
+        try:
+            return datetime.datetime.strptime(s[:10], fmt).date()
+        except Exception:
+            pass
+    return None
+
+def _fenetre_paiement_pour_mois(mois_key, jour_num):
+    """
+    لخدمة شهر mois_key (مثلاً 2026-11) ونهار الأداء jour_num (مثلاً 1):
+    - وقت الأداء هو 01/12/2026
+    - النافذة كتبدا 10 أيام قبل وقت الأداء (21/11/2026)
+    - وكتسالي 11 يوم قبل وقت الأداء ديال الشهر الجاي (21/12/2026)
+    """
+    try:
+        y, m = map(int, mois_key.split("-"))
+    except Exception:
+        return None, None
+    ny, nm = _mois_suivant(y, m)
+    due_date = _date_echeance_mois(ny, nm, jour_num)
+
+    nny, nnm = _mois_suivant(ny, nm)
+    next_due_date = _date_echeance_mois(nny, nnm, jour_num)
+
+    debut_fenetre = due_date - datetime.timedelta(days=10)
+    fin_fenetre = next_due_date - datetime.timedelta(days=11)
+    return debut_fenetre, fin_fenetre
+
+def determiner_mois_service_par_date(date_paie, jour_num=1):
+    """كيعرف أوتوماتيكياً إينا شهر خدمة كينتمي ليه هاد تاريخ الخلاص"""
+    cand_y, cand_m = _mois_precedent(date_paie.year, date_paie.month)
+    for _ in range(3):
+        m_key = f"{cand_y}-{cand_m:02d}"
+        d_deb, d_fin = _fenetre_paiement_pour_mois(m_key, jour_num)
+        if d_deb and d_fin and d_deb <= date_paie <= d_fin:
+            return m_key
+        cand_y, cand_m = _mois_suivant(cand_y, cand_m)
+    py, pm = _mois_precedent(date_paie.year, date_paie.month)
+    return f"{py}-{pm:02d}"
+
+def verifier_paiement_client_mois(df_fin, res_nom, mois_key, jour_paie_str="1"):
+    """
+    كيتحقق من ورقة Finances واش الإقامة خلصات خدمة الشهر mois_key:
+    1) إيلا كان تاغ صريح [MOIS:YYYY-MM] كيعتمد عليه مباشرة.
+    2) وإلا كيعتمد على تاريخ الخلاص وسط نافذة (10 أيام قبل وقت الأداء حتى 11 يوم قبل الاستحقاق الموالي).
+    """
+    if df_fin is None or df_fin.empty:
+        return False, 0.0, "", ""
+    res_clean = str(res_nom).strip().lower()
+    if not res_clean:
+        return False, 0.0, "", ""
+
+    jour_num = extraire_jour_paiement(jour_paie_str) or 1
+    d_deb, d_fin = _fenetre_paiement_pour_mois(mois_key, jour_num)
+
+    df_entrees = df_fin[df_fin["Type"].astype(str).str.contains("Entrée", case=False, na=False)]
+    montant_total = 0.0
+    date_paie_str = ""
+    paye_par = ""
+    pattern_res = rf"(?<!\w){re.escape(res_clean)}(?!\w)"
+
+    for _, r in df_entrees.iterrows():
+        desc = str(r.get("Description", ""))
+        if not re.search(pattern_res, desc.lower()):
+            continue
+
+        # 1. تاغ صريح جديد [MOIS:YYYY-MM] (إيلا خلص شهر قديم بزاف من صفحة Suivi)
+        m_explicit = re.search(r"\[MOIS:(\d{4}-\d{2})\]", desc)
+        if m_explicit:
+            if m_explicit.group(1) != mois_key:
+                continue
+        else:
+            # 2. الحساب الذكي بالتاريخ (كيحل مشكل التقديم بـ 10 أيام أو التأخير أو التسميات القديمة)
+            d_row = _parse_date_safe(r.get("Date", ""))
+            if d_row and d_deb and d_fin:
+                if not (d_deb <= d_row <= d_fin):
+                    continue
+            else:
+                continue
+
+        montant_total += to_float_safe(r.get("Montant (MAD)", 0))
+        date_paie_str = str(r.get("Date", "")).strip()
+        paye_par = str(r.get("Paye_Par", "")).strip()
+
+    return (montant_total > 0), montant_total, date_paie_str, paye_par
+
+# --- 🚨 دالة تنبيه الأداء بالاعتماد على يوم الأداء (قبل يومين فقط + واش خالصة ولا لا) ---
 def verifier_alerte_paiement_client(df_fin, res_nom, jour_paie_str, today=None):
-    """
-    كترجع (واش_كاين_تنبيه, نص_التنبيه) بناءً على:
-    1) يوم الأداء ديال الإقامة (كل استحقاق فـ شهر M كيخلص الشهر M-1)
-    2) واش مقيدة خالصة فـ Finances لداك الشهر ولا لا
-    3) كتعلم فقط ابتداءً من يومين قبل يوم الأداء (أو فـ نهارو / إلى فاتو)
-    """
     if today is None:
         today = datetime.date.today()
 
@@ -228,7 +268,7 @@ def verifier_alerte_paiement_client(df_fin, res_nom, jour_paie_str, today=None):
     mois_facture_curr = f"{prev_y}-{prev_m:02d}"
 
     if diff_curr <= 2:
-        est_paye_curr, _, _, _ = verifier_paiement_client_mois(df_fin, res_nom, mois_facture_curr)
+        est_paye_curr, _, _, _ = verifier_paiement_client_mois(df_fin, res_nom, mois_facture_curr, jour_paie_str)
         if not est_paye_curr:
             if diff_curr == 2:
                 return True, f"باقي يومين (يوم {due_curr.strftime('%d/%m')})"
@@ -246,7 +286,7 @@ def verifier_alerte_paiement_client(df_fin, res_nom, jour_paie_str, today=None):
     mois_facture_next = f"{today.year}-{today.month:02d}"
 
     if 0 <= diff_next <= 2:
-        est_paye_next, _, _, _ = verifier_paiement_client_mois(df_fin, res_nom, mois_facture_next)
+        est_paye_next, _, _, _ = verifier_paiement_client_mois(df_fin, res_nom, mois_facture_next, jour_paie_str)
         if not est_paye_next:
             if diff_next == 2:
                 return True, f"باقي يومين (يوم {due_next.strftime('%d/%m')})"
@@ -1183,7 +1223,7 @@ if menu == "Tableau de bord":
         st.info("الجدول الزمني (Planning) فارغ حالياً.")
 
 # ==========================================
-# 1B. Suivi des Paiements (تتبع الخلاص - الشهر الماضي + حساب ذكي لنهار 15)
+# 1B. Suivi des Paiements (تتبع الخلاص - الشهر الماضي + نافذة 10 أيام قبل/بعد)
 # ==========================================
 elif menu == "Suivi des Paiements":
     st.header("💳 تتبع الخلاص الشهري للزبناء (Suivi des Paiements)")
@@ -1196,7 +1236,6 @@ elif menu == "Suivi des Paiements":
         st.info("لا توجد إقامات مسجلة حالياً.")
     else:
         today = datetime.date.today()
-        # دائماً كيعرض الشهر اللي قبلو (الشهر - 1) بشكل افتراضي
         def_annee, def_mois = _mois_precedent(today.year, today.month)
         annees_dispo = sorted(list(set([today.year - 1, def_annee, today.year, today.year + 1])))
 
@@ -1237,14 +1276,13 @@ elif menu == "Suivi des Paiements":
             jour_num = extraire_jour_paiement(jour_p) or 1
             date_echeance = _date_echeance_mois(next_y, next_m, jour_num)
 
-            est_paye, mnt_recu, _, _ = verifier_paiement_client_mois(df_fin, res, mois_key)
+            est_paye, mnt_recu, _, _ = verifier_paiement_client_mois(df_fin, res, mois_key, jour_p)
 
             if est_paye:
                 nb_payes += 1
                 total_encaisse += mnt_recu
                 statut_cell = "🟢 خالص"
             elif today < date_echeance:
-                # الإقامات اللي عندهم الخلاص مثلاً نهار 15 ومازال ما وصلش وقتهم
                 nb_en_cours += 1
                 statut_cell = f"🟡 جاري (الخلاص يوم {date_echeance.strftime('%d/%m')})"
                 clients_a_encaisser.append({"Résidence": res, "Prix": prix, "Tag": statut_cell})
@@ -1265,7 +1303,7 @@ elif menu == "Suivi des Paiements":
         k3.metric("🟡 مازال ما وصل وقتهم", f"{nb_en_cours}")
         k4.metric("🚨 باقي واجب الاستخلاص", f"{total_reste_du:,.0f} MAD")
 
-        st.caption(f"💡 الإقامات اللي كيتخلصو نهار 15 (أو وسط الشهر) كيبقاو بعلامة **🟡 جاري** حتى كيوصل نهار الأداء ديالهم، ومن بعد كيقلبو أوتوماتيكياً لـ **🔴 ما خالصش** إيلا ما تخلصوش.")
+        st.caption("💡 أي خلاص كيتقيد فـ حدود **10 أيام قبل** وقت الأداء أو **بعدو** كيتحسب أوتوماتيكياً على الشهر اللي قبلو (مثلاً خلاص 25/11 أو 05/12 كيتحسب نيشان على شهر نونبر).")
 
         df_suivi = pd.DataFrame(lignes_suivi)
         if filtre_statut == "🔴 ما خالصش":
@@ -1309,7 +1347,7 @@ elif menu == "Suivi des Paiements":
                         "Type": "Entrée (Revenu)",
                         "Categorie": "Abonnement Résidence",
                         "Montant (MAD)": mnt_sel,
-                        "Description": f"Paiement mensuel [{mois_key}] - {res_sel}",
+                        "Description": f"Paiement mensuel [MOIS:{mois_key}] - {res_sel}",
                         "Paye_Par": qui_sel
                     }])
                     df_fin = pd.concat([df_fin, new_fin], ignore_index=True)
@@ -1482,6 +1520,7 @@ elif menu == "Pointage & Paiements":
             info_c = df_clients[df_clients["Résidence"] == res_pay].iloc[0]
             cible_c = calculer_cible_passages(info_c.get("Services", ""))
             prix_c = to_float_safe(info_c.get("Prix TTC (MAD)", 500))
+            jour_c = extraire_jour_paiement(info_c.get("Jour de paiement", "1")) or 1
             
             en_attente_df = df_hist[(df_hist["Résidence"] == res_pay) & (df_hist["Statut"] == "En attente")]
             nb_att = len(en_attente_df)
@@ -1494,19 +1533,18 @@ elif menu == "Pointage & Paiements":
                 df_hist.loc[(df_hist["Résidence"] == res_pay) & (df_hist["Statut"] == "En attente"), "Statut"] = "Payé"
                 save_data("Historique", df_hist)
                 
-                p_y, p_m = _mois_precedent(datetime.date.today().year, datetime.date.today().month)
-                mois_facture_tag = f"{p_y}-{p_m:02d}"
+                mois_service_auto = determiner_mois_service_par_date(datetime.date.today(), jour_c)
                 new_fin = pd.DataFrame([{
                     "Date": str(datetime.date.today()),
                     "Type": "Entrée (Revenu)",
                     "Categorie": "Abonnement Résidence",
                     "Montant (MAD)": montant_encaisse,
-                    "Description": f"Paiement mensuel [{mois_facture_tag}] - {res_pay}",
+                    "Description": f"Paiement mensuel [MOIS:{mois_service_auto}] - {res_pay}",
                     "Paye_Par": encaisse_par
                 }])
                 df_fin = pd.concat([df_fin, new_fin], ignore_index=True)
                 save_data("Finances", df_fin)
-                st.success(f"🎉 تم تسجيل خلاص **{res_pay}** ({montant_encaisse} MAD) وتحديث الحصص إلى 'Payé'!")
+                st.success(f"🎉 تم تسجيل خلاص **{res_pay}** عن شهر **{mois_service_auto}** ({montant_encaisse} MAD) وتحديث الحصص إلى 'Payé'!")
                 st.rerun()
                 
     with tab3:
